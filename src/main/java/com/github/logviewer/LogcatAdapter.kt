@@ -59,32 +59,12 @@ class LogcatAdapter : ListAdapter<LogItem, LogcatAdapter.Holder>(DIFF) {
             if (levelFilter == null && textFilter == null) {
                 rawData
             } else {
-                rawData.filter { !shouldHide(it) }
+                rawData.filter { it.matchesLogcatFilters(levelFilter, textFilter) }
             }
         return filtered.reversed()
     }
 
-    private fun shouldHide(item: LogItem): Boolean {
-        val level = levelFilter
-        if (level != null && item.isFiltered(level)) {
-            return true
-        }
-        val needle = textFilter
-        return needle != null && !"${item.tag} ${item.content}".lowercase(Locale.getDefault()).contains(needle)
-    }
-
-    override fun onCreateViewHolder(
-        parent: ViewGroup,
-        viewType: Int,
-    ): Holder {
-        val binding =
-            LogcatViewerItemLogcatBinding.inflate(
-                LayoutInflater.from(parent.context),
-                parent,
-                false,
-            )
-        return Holder(binding)
-    }
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder = createLogcatHolder(parent)
 
     override fun onBindViewHolder(
         holder: Holder,
@@ -117,15 +97,17 @@ class LogcatAdapter : ListAdapter<LogItem, LogcatAdapter.Holder>(DIFF) {
 
         private val DIFF =
             object : DiffUtil.ItemCallback<LogItem>() {
-                override fun areItemsTheSame(
-                    oldItem: LogItem,
-                    newItem: LogItem,
-                ) = oldItem === newItem
+                override fun areItemsTheSame(oldItem: LogItem, newItem: LogItem) = oldItem === newItem
 
-                override fun areContentsTheSame(
-                    oldItem: LogItem,
-                    newItem: LogItem,
-                ) = oldItem == newItem
+                override fun areContentsTheSame(oldItem: LogItem, newItem: LogItem) = oldItem == newItem
             }
     }
+}
+
+internal fun createLogcatHolder(parent: ViewGroup): LogcatAdapter.Holder =
+    LogcatAdapter.Holder(LogcatViewerItemLogcatBinding.inflate(LayoutInflater.from(parent.context), parent, false))
+
+internal fun LogItem.matchesLogcatFilters(level: String?, needle: String?): Boolean {
+    if (level != null && isFiltered(level)) return false
+    return needle == null || "$tag $content".lowercase(Locale.getDefault()).contains(needle)
 }

@@ -26,6 +26,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.github.logviewer.databinding.LogcatViewerFragmentLogcatBinding
 import com.google.android.material.snackbar.Snackbar
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.debounce
@@ -37,9 +38,7 @@ import me.zhanghai.android.fastscroll.FastScrollerBuilder
 import java.io.IOException
 import java.text.ParseException
 import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
-import java.util.Scanner
 import java.util.regex.Pattern
 
 class LogcatFragment :
@@ -47,7 +46,6 @@ class LogcatFragment :
     Toolbar.OnMenuItemClickListener {
     companion object {
         private const val FLUSH_INTERVAL_MS = 50L
-        private const val MAX_BUFFER_SIZE = 1000
         private const val THROTTLE_BUFFER_SIZE = 300
         private const val THROTTLE_SLEEP_MS = 10L
         private const val FLUSH_BATCH_SIZE = 100
@@ -66,22 +64,23 @@ class LogcatFragment :
     private var _binding: LogcatViewerFragmentLogcatBinding? = null
     private val binding get() = checkNotNull(_binding)
     private val excludeList: MutableList<Pattern> = ArrayList()
-    private val adapter = LogcatAdapter()
-    private var reading = false
-    private var latestTime: Date? = null
+    private val adapter = RecentLogcatAdapter()
+    private lateinit var history: LogcatHistory
+    private val readerLock = Any()
+    private val cursor = LogcatCursor()
 
     @Volatile
+    private var readThread: Thread? = null
+
     private var logProcess: Process? = null
-
-    @Volatile
-    private var logReader: Scanner? = null
-    private val logBuffer = ArrayList<LogItem>()
+    private val logBuffer = ArrayDeque<LogItem>()
     private val flushHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val flushRunnable = Runnable { flushBuffer() }
     private var emptyViewObserver: RecyclerView.AdapterDataObserver? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        history = LogcatHistory(requireContext().cacheDir)
         arguments?.getStringArrayList("exclude_list")?.let {
             for (pattern in it) {
                 excludeList.add(Pattern.compile(pattern))
@@ -218,11 +217,12 @@ class LogcatFragment :
 
     override fun onPause() {
         super.onPause()
-        stopReadLogcat()
-        // 直接销毁进程并关闭 reader，让阻塞的 hasNextLine() 立即返回
-        logProcess?.destroy()
-        logReader?.close()
-        // 取消待执行的 flush 任务，避免 onPause 后继续 post Runnable
+        val process =
+            synchronized(logBuffer) {
+                readThread = null
+                logProcess.also { logProcess = null }
+            }
+        process?.destroy()
         flushHandler.removeCallbacks(flushRunnable)
     }
 
@@ -234,85 +234,98 @@ class LogcatFragment :
         super.onDestroyView()
     }
 
-    private fun startReadLogcat() {
-        object : Thread("logcat-activity") {
-            @Suppress("PrintStackTrace")
-            override fun run() {
-                super.run()
-                reading = true
-                try {
-                    val cmd = ArrayList(mutableListOf("logcat", "-v", "threadtime"))
-                    latestTime?.let {
-                        val sdf = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.getDefault())
-                        cmd.add("-T")
-                        cmd.add(sdf.format(it))
-                    }
-                    val process = ProcessBuilder(cmd).start()
-                    logProcess = process
-                    val reader = Scanner(process.inputStream)
-                    logReader = reader
-                    scheduleFlush()
-
-                    while (reading && reader.hasNextLine()) {
-                        val line = reader.nextLine()
-                        val ignored =
-                            LogItem.IGNORED_LOG.matcher(line).matches() ||
-                                excludeList.any { it.matcher(line).matches() }
-                        if (!ignored) {
-                            try {
-                                val item = LogItem(line)
-                                latestTime = item.time
-                                synchronized(logBuffer) {
-                                    logBuffer.add(item)
-                                    if (logBuffer.size > MAX_BUFFER_SIZE) {
-                                        logBuffer.subList(0, logBuffer.size - MAX_BUFFER_SIZE).clear()
-                                    }
-                                    if (logBuffer.size > THROTTLE_BUFFER_SIZE) {
-                                        Thread.sleep(THROTTLE_SLEEP_MS)
-                                    }
-                                }
-                            } catch (e: ParseException) {
-                                e.printStackTrace()
-                            } catch (e: NumberFormatException) {
-                                e.printStackTrace()
-                            } catch (e: IllegalStateException) {
-                                e.printStackTrace()
-                            }
-                        }
-                    }
-                } catch (e: IOException) {
-                    e.printStackTrace()
-                } finally {
-                    logProcess?.destroy()
-                    logReader?.close()
-                    stopReadLogcat()
-                    flushHandler.removeCallbacks(flushRunnable)
-                }
-            }
-        }.start()
+    override fun onDestroy() {
+        history.close()
+        super.onDestroy()
     }
 
-    private fun stopReadLogcat() {
-        reading = false
+    private fun startReadLogcat() {
+        val worker = Thread({ synchronized(readerLock) { readLogcat() } }, "logcat-activity")
+        readThread = worker
+        worker.start()
+        scheduleFlush()
+    }
+
+    @Suppress("PrintStackTrace")
+    private fun readLogcat() {
+        val worker = Thread.currentThread()
+        if (readThread !== worker) return
+        val command = mutableListOf("logcat", "-v", "threadtime")
+        cursor.resume()?.let { time ->
+            val format = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.getDefault())
+            command.add("-T")
+            command.add(format.format(time))
+        }
+        var process: Process? = null
+        try {
+            process = ProcessBuilder(command).start()
+            synchronized(logBuffer) {
+                // Pause may have run while the subprocess was still starting.
+                if (readThread !== worker) return
+                logProcess = process
+            }
+            process.inputStream.bufferedReader().use { reader ->
+                while (readThread === worker) {
+                    val line = reader.readLine() ?: break
+                    queueLine(line, worker)
+                }
+            }
+        } catch (e: IOException) {
+            if (readThread === worker) e.printStackTrace()
+        } finally {
+            process?.destroy()
+            synchronized(logBuffer) {
+                if (readThread === worker) {
+                    logProcess = null
+                    readThread = null
+                }
+            }
+        }
+    }
+
+    @Suppress("PrintStackTrace")
+    private fun queueLine(line: String, worker: Thread) {
+        if (LogItem.IGNORED_LOG.matcher(line).matches() || excludeList.any { it.matcher(line).matches() }) return
+        try {
+            val item = LogItem(line)
+            val generation =
+                synchronized(logBuffer) {
+                    if (readThread !== worker || !cursor.accept(item)) return
+                    history.generation
+                }
+            history.append(item.origin, generation)
+            val throttle =
+                synchronized(logBuffer) {
+                    if (generation != history.generation) return
+                    if (logBuffer.size == RecentLogcatAdapter.MAX_RECENT_ENTRIES) logBuffer.removeFirst()
+                    logBuffer.addLast(item)
+                    logBuffer.size > THROTTLE_BUFFER_SIZE
+                }
+            if (throttle) Thread.sleep(THROTTLE_SLEEP_MS)
+        } catch (e: ParseException) {
+            e.printStackTrace()
+        } catch (e: NumberFormatException) {
+            e.printStackTrace()
+        } catch (e: IllegalStateException) {
+            e.printStackTrace()
+        }
     }
 
     private fun scheduleFlush() {
-        if (!reading) return
+        if (readThread == null && synchronized(logBuffer) { logBuffer.isEmpty() }) return
         flushHandler.postDelayed(flushRunnable, FLUSH_INTERVAL_MS)
     }
 
     private fun flushBuffer() {
-        if (_binding == null || !isAdded || !reading) return
-        val batch: ArrayList<LogItem>
-        synchronized(logBuffer) {
-            if (logBuffer.isEmpty()) {
-                scheduleFlush()
-                return
+        if (_binding == null || !isResumed) return
+        val batch =
+            synchronized(logBuffer) {
+                if (logBuffer.isEmpty()) {
+                    emptyList()
+                } else {
+                    List(minOf(logBuffer.size, FLUSH_BATCH_SIZE)) { logBuffer.removeFirst() }
+                }
             }
-            val count = minOf(logBuffer.size, FLUSH_BATCH_SIZE)
-            batch = ArrayList(logBuffer.subList(0, count))
-            logBuffer.subList(0, count).clear()
-        }
         adapter.appendAll(batch)
         scheduleFlush()
     }
@@ -320,6 +333,10 @@ class LogcatFragment :
     override fun onMenuItemClick(item: MenuItem) =
         when (item.itemId) {
             R.id.clear -> {
+                synchronized(logBuffer) {
+                    logBuffer.clear()
+                    history.clear()
+                }
                 adapter.clear()
                 true
             }
@@ -327,12 +344,9 @@ class LogcatFragment :
             R.id.export -> {
                 val owner = viewLifecycleOwner
                 val context = requireContext()
-                owner.lifecycleScope.launch {
-                    val exportedFile =
-                        ExportLogFileUtils.exportLogs(
-                            context.externalCacheDir,
-                            adapter.snapshot(),
-                        )
+                // Enter export inline to pin the history at the menu action, before dispatching to IO.
+                owner.lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    val exportedFile = ExportLogFileUtils.exportHistory(history) { context.externalCacheDir }
                     owner.withResumed {
                         if (exportedFile == null) {
                             Snackbar
@@ -342,14 +356,16 @@ class LogcatFragment :
                                     Snackbar.LENGTH_SHORT,
                                 ).show()
                         } else {
-                            val uri = LogcatFileProvider.getUriForFile(
-                                context,
-                                "${context.packageName}.logcat_fileprovider",
-                                exportedFile,
-                            )
-                            val shareIntent = Intent(Intent.ACTION_SEND)
-                                .setType("text/plain")
-                                .putExtra(Intent.EXTRA_STREAM, uri)
+                            val uri =
+                                LogcatFileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.logcat_fileprovider",
+                                    exportedFile,
+                                )
+                            val shareIntent =
+                                Intent(Intent.ACTION_SEND)
+                                    .setType("text/plain")
+                                    .putExtra(Intent.EXTRA_STREAM, uri)
                             if (context.packageManager.queryIntentActivities(shareIntent, 0).isEmpty()) {
                                 Snackbar
                                     .make(

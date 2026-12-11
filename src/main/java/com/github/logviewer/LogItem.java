@@ -71,7 +71,9 @@ public class LogItem {
         String prefixText = matcher.group(5);
         String contentText = matcher.group(6);
 
-        time = sDateFormat.parse(timeText);
+        synchronized (sDateFormat) {
+            time = sDateFormat.parse(timeText);
+        }
         processId = Integer.parseInt(pidText);
         threadId = Integer.parseInt(tidText);
         priority = tagText;
